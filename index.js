@@ -269,6 +269,27 @@ async function connectToWhatsApp() {
 
     sock.ev.on('creds.update', saveCreds);
 
+    // কল আসলে অটো মেসেজ দেওয়া
+    sock.ev.on('call', async (calls) => {
+        if (!isBotGloballyActive()) return;
+
+        for (const call of calls) {
+            if (call.status === 'offer') {
+                const callerJid = call.from;
+                if (isChatFiltered(callerJid)) continue;
+
+                try {
+                    await sock.sendPresenceUpdate('composing', callerJid);
+                    await delay(1500);
+                } catch (e) {}
+                const sentMsg = await sock.sendMessage(callerJid, {
+                    text: "দয়া করে কল না দিয়ে আপনার বিষয়টি মেসেজে লিখে জানান ভাই, আমরা মেসেজেই সাহায্য করব।"
+                });
+                if (sentMsg?.key?.id) botSentMessageIds.add(sentMsg.key.id);
+            }
+        }
+    });
+
     sock.ev.on('messages.upsert', async (m) => {
         if (!m || !m.messages || m.type !== 'notify') return;
 
@@ -293,7 +314,7 @@ async function connectToWhatsApp() {
 
             const text = (msg.message?.conversation || msg.message?.extendedTextMessage?.text || msg.message?.imageMessage?.caption || msg.message?.documentMessage?.caption || "").trim();
 
-            // এডমিন কমান্ড
+            // এডমিন কমান্ড (#off, #on, #stop)
             if (msg.key.fromMe) {
                 const cleanCmd = text.toLowerCase();
                 if (cleanCmd === "#off") { setGlobalBotStatus(false); return; }
@@ -331,33 +352,22 @@ async function connectToWhatsApp() {
 
             if (!text && !base64Image && !extractedPdfText) continue;
 
-            // ==================== ফিল্টার ১: কাস্টমার কি আসলেই চাকরির বিষয়ে কিছু জানতে চেয়েছে? ====================
-            // এই শব্দগুলো থাকলে নিশ্চিত হওয়া যাবে যে এটি চাকরির আলোচনা
+            // ==================== ফিল্টার ১: চাকরির প্রশ্ন যাচাই ====================
             const isActualJobInquiry = /(চাকরি|নিয়োগ|নিয়োগ|সার্কুলার|আবেদন|বিজ্ঞপ্তি|ভ্যাকেন্সি|জব|পদ|বোয়েসেল|বোয়েসেল|boesl|apply|circular|job|vacancy|post)/i.test(text) || base64Image !== null || extractedPdfText.length > 0;
 
-            // ==================== ফিল্টার ২: কুশল বিনিময় ও সাধারণ কথা হ্যান্ডলার ====================
-            // যদি এটি কোনো চাকরির প্রশ্ন না হয়, তবে কোনো ফাইল পাঠানো বা লক করা কঠোরভাবে নিষিদ্ধ!
+            // ==================== ফিল্টার ২: কুশল বিনিময় ও সাধারণ কথা ====================
             if (!isActualJobInquiry) {
                 let greetingReply = "";
 
-                // সালাম
                 if (/সালাম|আসসালামু|assalam|salam|slm/i.test(text)) {
                     greetingReply = "ওয়ালাইকুম আসসালাম।";
-                }
-                // কি খবর / কি অবস্থা
-                else if (/কি খবর|ki khobor|ki obostha|কি অবস্থা/i.test(text)) {
+                } else if (/কি খবর|ki khobor|ki obostha|কি অবস্থা/i.test(text)) {
                     greetingReply = "আলহামদুলিল্লাহ ভালো ভাই, আপনার কি খবর? কোনো চাকরির বিষয়ে সাহায্য লাগলে বলুন।";
-                }
-                // কেমন আছেন
-                else if (/কেমন আছেন|kemon asen|kmn asen|ভালো আছেন/i.test(text)) {
+                } else if (/কেমন আছেন|kemon asen|kmn asen|ভালো আছেন/i.test(text)) {
                     greetingReply = "আলহামদুলিল্লাহ, ভালো আছি।";
-                }
-                // হাই / হ্যালো / ডাকাডাকি
-                else if (/^(হাই|হ্যালো|hello|hi|hlw|helo|ভাই|vai|bhai|ভাইয়া)[\s!?.]*$/i.test(text)) {
+                } else if (/^(হাই|হ্যালো|hello|hi|hlw|helo|ভাই|vai|bhai|ভাইয়া)[\s!?.]*$/i.test(text)) {
                     greetingReply = "জি ভাই, বলুন কীভাবে সাহায্য করতে পারি?";
-                }
-                // অন্য যেকোনো অস্পষ্ট বা সাধারণ কথা
-                else {
+                } else {
                     greetingReply = "জি ভাই, কোনো চাকরির আবেদন বা সার্কুলার নিয়ে সাহায্য লাগলে জানান।";
                 }
 
@@ -366,26 +376,19 @@ async function connectToWhatsApp() {
                 const sent = await sock.sendMessage(jid, { text: greetingReply });
                 if (sent?.key?.id) botSentMessageIds.add(sent.key.id);
                 try { await sock.sendPresenceUpdate('paused', jid); } catch (e) {}
-
-                // 🔥 মনে রাখবেন: সাধারণ কথায় কাস্টমারকে লক করা হবে না! সে পরবর্তী মূল প্রশ্ন করতে পারবে।
                 continue;
             }
 
-            // ==================== ফিল্টার ৩: শুধুমাত্র চাকরির ক্ষেত্রে পদ্ধতি যাচাই ও টেক্সট ফাইল পাঠানো ====================
+            // ==================== ফিল্টার ৩: চাকরির ক্ষেত্রে পদ্ধতি যাচাই ও টেক্সট ফাইল পাঠানো ====================
             try { await sock.sendPresenceUpdate('composing', jid); } catch (e) {}
 
             let methodCategory = "ONLINE";
 
-            // ক) বোয়েসেল
             if (/বোয়েসেল|বোয়েসেল|boesl/i.test(text)) {
                 methodCategory = "BSL";
-            } 
-            // খ) ছবি বা পিডিএফ
-            else if (base64Image || extractedPdfText) {
+            } else if (base64Image || extractedPdfText) {
                 methodCategory = await classifyJobMethod(extractedPdfText, base64Image);
-            } 
-            // গ) চাকরির নাম দিয়ে সার্চ
-            else {
+            } else {
                 const article = await searchJobOnline(text);
                 if (article) {
                     methodCategory = await classifyJobMethod(article, null);
@@ -442,6 +445,40 @@ async function connectToWhatsApp() {
 
 connectToWhatsApp();
 
+// ==================== পেয়ারিং কোড (ক্যামেরা ছাড়া লিংক) ====================
+app.get('/pair', async (req, res) => {
+    try {
+        const phone = (req.query.phone || ADMIN_NUMBER).replace(/[^0-9]/g, '');
+        if (!phone || phone.length < 10) {
+            return res.send('<h3>অনুগ্রহ করে সঠিক নম্বর দিন। উদাহরণ: /pair?phone=88017XXXXXXXX</h3>');
+        }
+
+        if (sock && sock.authState && sock.authState.creds && sock.authState.creds.registered) {
+            return res.send('<h2 style="font-family:sans-serif;text-align:center;color:green;">✅ WhatsApp is Already Connected!</h2>');
+        }
+
+        const code = await sock.requestPairingCode(phone);
+
+        res.send(`
+            <div style="font-family:sans-serif;text-align:center;padding:40px;">
+                <h2>ক্যামেরা ছাড়া লিংক করার পেয়ারিং কোড:</h2>
+                <div style="background:#25D366;color:white;display:inline-block;padding:15px 30px;border-radius:12px;font-size:36px;letter-spacing:6px;font-weight:bold;margin:20px 0;">
+                    ${code}
+                </div>
+                <div style="font-size:16px;line-height:1.8;max-width:520px;margin:auto;text-align:left;background:#f9f9f9;padding:20px;border-radius:10px;border:1px solid #ddd;">
+                    <b>ফোনে যেভাবে কোডটি বসাবেন:</b><br>
+                    ১. WhatsApp খুলুন ➡️ ৩ ডট মেনু (বা Settings)।<br>
+                    ২. <b>Linked devices</b> ➡️ <b>Link a device</b> এ চাপুন।<br>
+                    ৩. একদম নিচে <b>"Link with phone number instead"</b> (বা নম্বর দিয়ে লিংক করুন)-এ চাপুন।<br>
+                    ৪. উপরের এই ৮ অক্ষরের কোডটি সেখানে বসিয়ে দিন।
+                </div>
+            </div>
+        `);
+    } catch (err) {
+        res.send('<h3>Pairing Code Error: ' + err.message + '</h3>');
+    }
+});
+
 // ==================== রিসেট, QR কোড ও চ্যানেল পোস্ট API ====================
 app.get('/reset', (req, res) => {
     try {
@@ -450,7 +487,7 @@ app.get('/reset', (req, res) => {
         }
         app.locals.qr = null;
         connectToWhatsApp();
-        res.send('<h2 style="font-family:sans-serif;text-align:center;color:blue;">🔄 সেশন রিসেট হয়েছে! ২ সেকেন্ড পর <a href="/qr">এখানে ক্লিক করে QR স্ক্যান করুন</a>।</h2>');
+        res.send('<h2 style="font-family:sans-serif;text-align:center;color:blue;">🔄 সেশন রিসেট হয়েছে! ২ সেকেন্ড পর <a href="/qr">QR স্ক্যান করুন</a> অথবা <a href="/pair">কোড দিয়ে লিংক করুন</a>।</h2>');
     } catch (e) {
         res.send('Reset error: ' + e.message);
     }
@@ -459,7 +496,7 @@ app.get('/reset', (req, res) => {
 app.get('/qr', async (req, res) => {
     if (app.locals.qr) {
         const qrImage = await QRCode.toDataURL(app.locals.qr);
-        res.send(`<h2 style="font-family:sans-serif;text-align:center;">Scan with WhatsApp:</h2><div style="text-align:center;"><img src="${qrImage}"/></div>`);
+        res.send(`<h2 style="font-family:sans-serif;text-align:center;">Scan with WhatsApp:</h2><div style="text-align:center;"><img src="${qrImage}"/></div><p style="text-align:center;"><a href="/pair">ক্যামেরা ছাড়া কোড দিয়ে লিংক করতে চাইলে এখানে ক্লিক করুন</a></p>`);
     } else {
         res.send('<h2 style="font-family:sans-serif;text-align:center;color:green;">✅ WhatsApp is Already Connected!</h2>');
     }
