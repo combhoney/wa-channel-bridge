@@ -4,6 +4,13 @@ const QRCode = require('qrcode');
 const fs = require('fs');
 const pdfParse = require('pdf-parse');
 
+process.on('uncaughtException', (err) => {
+    console.error('⚠️ Uncaught Exception:', err?.message || err);
+});
+process.on('unhandledRejection', (err) => {
+    console.error('⚠️ Unhandled Rejection:', err?.message || err);
+});
+
 const app = express();
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
@@ -61,7 +68,7 @@ function setGlobalBotStatus(status) {
     } catch (e) {}
 }
 
-// ==================== ChatFilter.json (যাদের অলরেডি টেমপ্লেট দেওয়া হয়েছে) ====================
+// ==================== ChatFilter.json ====================
 const CHAT_FILTER_FILE = './ChatFilter.json';
 
 function getStoppedUsersList() {
@@ -88,7 +95,7 @@ function isChatFiltered(jid) {
     return list.has(jid);
 }
 
-// ==================== নির্দিষ্ট টেক্সট ফাইল থেকে মেসেজ পড়ার ফাংশন ====================
+// ==================== টেক্সট ফাইল থেকে মেসেজ পড়া ====================
 function getFileContent(fileName, defaultText) {
     const path = `./${fileName}`;
     if (fs.existsSync(path)) {
@@ -120,12 +127,12 @@ async function fetchLastTwoMonthsJobs() {
     for (const site of JOB_SITES) {
         let page = 1;
         let keepFetching = true;
-        while (keepFetching && page <= 5) {
+        while (keepFetching && page <= 3) {
             try {
-                const res = await fetch(`${site}?per_page=20&page=${page}`);
+                const res = await fetch(`${site}?per_page=15&page=${page}`, { signal: AbortSignal.timeout(8000) });
                 if (!res.ok) break;
                 const posts = await res.json();
-                if (!posts || posts.length === 0) break;
+                if (!Array.isArray(posts) || posts.length === 0) break;
 
                 for (const post of posts) {
                     const postDate = new Date(post.date);
@@ -134,10 +141,10 @@ async function fetchLastTwoMonthsJobs() {
                         break;
                     }
                     allJobs.push({
-                        title: post.title.rendered,
-                        date: post.date.split('T')[0],
+                        title: post.title?.rendered || '',
+                        date: String(post.date || '').split('T')[0],
                         details: cleanHTML(post.content?.rendered || post.excerpt?.rendered || "").slice(0, 1000),
-                        link: post.link
+                        link: post.link || ''
                     });
                 }
                 page++;
@@ -187,7 +194,7 @@ async function searchJobOnline(userMessage) {
     return null;
 }
 
-// ==================== এআই ক্লাসিফায়ার (আবেদন পদ্ধতি নির্ণয়) ====================
+// ==================== এআই ক্লাসিফায়ার ====================
 async function classifyJobMethod(articleText, base64Image = null) {
     const systemPrompt = `
 You are a strict job application method classifier.
@@ -276,7 +283,7 @@ async function waitForConnection(timeoutMs = 25000) {
     }
     while (Date.now() - start < timeoutMs) {
         if (sock && isWaConnected) return true;
-        if (app.locals.qr) return false; // QR স্ক্যান বাকি থাকলে অযথা ওয়েট করবে না
+        if (app.locals.qr) return false;
         await delay(500);
     }
     return Boolean(sock && isWaConnected);
@@ -292,12 +299,13 @@ async function connectToWhatsApp() {
             const latest = await fetchLatestWaWebVersion();
             version = latest?.version;
         } catch (e) {
-            console.log('⚠️ fetchLatestWaWebVersion failed, using built-in WA version:', e.message);
+            console.log('⚠️ fetchLatestWaWebVersion failed:', e?.message || e);
         }
 
-        if (sock && sock.ev) {
-            try { sock.ev.removeAllListeners(); } catch (e) {}
-            try { sock.end(); } catch (e) {}
+        const prevSock = sock;
+        if (prevSock) {
+            sock = null;
+            try { prevSock.ws?.close(); } catch (e) {}
         }
 
         const socketOpts = {
@@ -310,13 +318,13 @@ async function connectToWhatsApp() {
         };
         if (version) socketOpts.version = version;
 
-        sock = makeWASocket(socketOpts);
+        const mySock = makeWASocket(socketOpts);
+        sock = mySock;
 
-        sock.ev.on('creds.update', saveCreds);
+        mySock.ev.on('creds.update', saveCreds);
 
-        // কল আসলে অটো মেসেজ দেওয়া
-        sock.ev.on('call', async (calls) => {
-            if (!isBotGloballyActive() || !isWaConnected) return;
+        mySock.ev.on('call', async (calls) => {
+            if (sock !== mySock || !isBotGloballyActive() || !isWaConnected) return;
 
             for (const call of calls) {
                 if (call.status === 'offer') {
@@ -324,10 +332,10 @@ async function connectToWhatsApp() {
                     if (isChatFiltered(callerJid)) continue;
 
                     try {
-                        await sock.sendPresenceUpdate('composing', callerJid);
+                        await mySock.sendPresenceUpdate('composing', callerJid);
                         await delay(1500);
                     } catch (e) {}
-                    const sentMsg = await sock.sendMessage(callerJid, {
+                    const sentMsg = await mySock.sendMessage(callerJid, {
                         text: "দয়া করে কল না দিয়ে আপনার বিষয়টি মেসেজে লিখে জানান ভাই, আমরা মেসেজেই সাহায্য করব।"
                     });
                     if (sentMsg?.key?.id) botSentMessageIds.add(sentMsg.key.id);
@@ -335,8 +343,8 @@ async function connectToWhatsApp() {
             }
         });
 
-        sock.ev.on('messages.upsert', async (m) => {
-            if (!m || !m.messages || m.type !== 'notify') return;
+        mySock.ev.on('messages.upsert', async (m) => {
+            if (sock !== mySock || !m || !m.messages || m.type !== 'notify') return;
 
             for (const msg of m.messages) {
                 const jid = msg.key?.remoteJid;
@@ -413,15 +421,15 @@ async function connectToWhatsApp() {
                         greetingReply = "জি ভাই, কোনো চাকরির আবেদন বা সার্কুলার নিয়ে সাহায্য লাগলে জানান।";
                     }
 
-                    try { await sock.sendPresenceUpdate('composing', jid); } catch (e) {}
+                    try { await mySock.sendPresenceUpdate('composing', jid); } catch (e) {}
                     await delay(1500);
-                    const sent = await sock.sendMessage(jid, { text: greetingReply });
+                    const sent = await mySock.sendMessage(jid, { text: greetingReply });
                     if (sent?.key?.id) botSentMessageIds.add(sent.key.id);
-                    try { await sock.sendPresenceUpdate('paused', jid); } catch (e) {}
+                    try { await mySock.sendPresenceUpdate('paused', jid); } catch (e) {}
                     continue;
                 }
 
-                try { await sock.sendPresenceUpdate('composing', jid); } catch (e) {}
+                try { await mySock.sendPresenceUpdate('composing', jid); } catch (e) {}
 
                 let methodCategory = "ONLINE";
 
@@ -451,9 +459,9 @@ async function connectToWhatsApp() {
 
                 await delay(2000);
 
-                const sent = await sock.sendMessage(jid, { text: finalReply });
+                const sent = await mySock.sendMessage(jid, { text: finalReply });
                 if (sent?.key?.id) botSentMessageIds.add(sent.key.id);
-                try { await sock.sendPresenceUpdate('paused', jid); } catch (e) {}
+                try { await mySock.sendPresenceUpdate('paused', jid); } catch (e) {}
 
                 addStoppedUser(jid);
                 pausedUsers.set(jid, Infinity);
@@ -461,7 +469,8 @@ async function connectToWhatsApp() {
             }
         });
 
-        sock.ev.on('connection.update', (update) => {
+        mySock.ev.on('connection.update', (update) => {
+            if (sock !== mySock) return;
             const { connection, qr, lastDisconnect } = update;
             if (qr) {
                 app.locals.qr = qr;
@@ -499,15 +508,17 @@ async function connectToWhatsApp() {
     } catch (err) {
         isWaConnected = false;
         isConnecting = false;
-        lastCloseReason = err.message || 'connect_error';
+        lastCloseReason = err?.message || 'connect_error';
         console.log('❌ connectToWhatsApp error:', lastCloseReason);
         scheduleReconnect(5000);
     }
 }
 
-connectToWhatsApp();
+// ==================== রুট, স্ট্যাটাস, পেয়ারিং ও চ্যানেল API ====================
+app.get('/', (req, res) => {
+    res.json({ ok: true, connected: isWaConnected, lastCloseReason });
+});
 
-// ==================== স্ট্যাটাস / কিপ-অ্যালাইভ এন্ডপয়েন্ট ====================
 app.get('/status', (req, res) => {
     res.json({
         connected: isWaConnected,
@@ -518,7 +529,6 @@ app.get('/status', (req, res) => {
     });
 });
 
-// ==================== পেয়ারিং কোড (ক্যামেরা ছাড়া লিংক) ====================
 app.get('/pair', async (req, res) => {
     try {
         const phone = (req.query.phone || ADMIN_NUMBER).replace(/[^0-9]/g, '');
@@ -556,7 +566,6 @@ app.get('/pair', async (req, res) => {
     }
 });
 
-// ==================== রিসেট, QR কোড ও চ্যানেল পোস্ট API ====================
 app.get('/reset', (req, res) => {
     try {
         isWaConnected = false;
@@ -565,9 +574,10 @@ app.get('/reset', (req, res) => {
             clearTimeout(reconnectTimer);
             reconnectTimer = null;
         }
-        if (sock && sock.ev) {
-            try { sock.ev.removeAllListeners(); } catch (e) {}
-            try { sock.end(); } catch (e) {}
+        const prevSock = sock;
+        sock = null;
+        if (prevSock) {
+            try { prevSock.ws?.close(); } catch (e) {}
         }
         if (fs.existsSync('baileys_auth')) {
             fs.rmSync('baileys_auth', { recursive: true, force: true });
@@ -655,8 +665,10 @@ app.post('/send', async (req, res) => {
     }
 });
 
-fetchLastTwoMonthsJobs();
-setInterval(fetchLastTwoMonthsJobs, 12 * 60 * 60 * 1000);
-
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running on port ${PORT}`);
+    connectToWhatsApp();
+    setTimeout(() => { fetchLastTwoMonthsJobs().catch(() => {}); }, 15000);
+    setInterval(() => { fetchLastTwoMonthsJobs().catch(() => {}); }, 12 * 60 * 60 * 1000);
+});
