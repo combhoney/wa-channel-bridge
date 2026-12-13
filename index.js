@@ -22,11 +22,9 @@ let lastCloseReason = 'initializing';
 let reconnectTimer = null;
 let discoveredChannels = new Map();
 
-// ==================== কনফিগারেশন ====================
-let ADMIN_NUMBER = process.env.ADMIN_NUMBER || "8801540503092@s.whatsapp.net";
-if (ADMIN_NUMBER && !ADMIN_NUMBER.endsWith('@s.whatsapp.net')) {
-    ADMIN_NUMBER = ADMIN_NUMBER.replace(/[^0-9]/g, '') + '@s.whatsapp.net';
-}
+// ==================== কনফিগারেশন (01540503092 ফিক্সড) ====================
+const FIXED_PHONE = "8801540503092";
+const ADMIN_NUMBER = `${FIXED_PHONE}@s.whatsapp.net`;
 
 const API_KEYS = process.env.API_KEYS
     ? process.env.API_KEYS.split(',').map(k => k.trim()).filter(Boolean)
@@ -289,6 +287,19 @@ async function waitForConnection(timeoutMs = 25000) {
     return Boolean(sock && isWaConnected);
 }
 
+async function waitForPairingReady(timeoutMs = 8000) {
+    const start = Date.now();
+    if (!sock && !isConnecting && !reconnectTimer) {
+        connectToWhatsApp();
+    }
+    while (Date.now() - start < timeoutMs) {
+        if (isWaConnected) return true;
+        if (sock && app.locals.qr) return true;
+        await delay(400);
+    }
+    return Boolean(sock);
+}
+
 async function connectToWhatsApp() {
     if (isConnecting) return;
     isConnecting = true;
@@ -310,6 +321,7 @@ async function connectToWhatsApp() {
 
         const socketOpts = {
             auth: state,
+            browser: ['Ubuntu', 'Chrome', '22.04.4'],
             printQRInTerminal: false,
             connectTimeoutMs: 60000,
             keepAliveIntervalMs: 25000,
@@ -516,7 +528,7 @@ async function connectToWhatsApp() {
 
 // ==================== রুট, স্ট্যাটাস, পেয়ারিং ও চ্যানেল API ====================
 app.get('/', (req, res) => {
-    res.json({ ok: true, connected: isWaConnected, lastCloseReason });
+    res.json({ ok: true, connected: isWaConnected, phone: FIXED_PHONE, lastCloseReason });
 });
 
 app.get('/status', (req, res) => {
@@ -524,6 +536,7 @@ app.get('/status', (req, res) => {
         connected: isWaConnected,
         connecting: isConnecting,
         hasQr: Boolean(app.locals.qr),
+        phone: FIXED_PHONE,
         lastCloseReason,
         channels: discoveredChannels.size
     });
@@ -531,17 +544,25 @@ app.get('/status', (req, res) => {
 
 app.get('/pair', async (req, res) => {
     try {
-        const phone = (req.query.phone || ADMIN_NUMBER).replace(/[^0-9]/g, '');
+        let phone = (req.query.phone || FIXED_PHONE).replace(/[^0-9]/g, '');
+        if (phone.startsWith('01') && phone.length === 11) {
+            phone = '88' + phone;
+        }
         if (!phone || phone.length < 10) {
-            return res.send('<h3>অনুগ্রহ করে সঠিক নম্বর দিন। উদাহরণ: /pair?phone=88017XXXXXXXX</h3>');
+            phone = FIXED_PHONE;
         }
 
         if (isWaConnected) {
             return res.send('<h2 style="font-family:sans-serif;text-align:center;color:green;">✅ WhatsApp is Already Connected!</h2>');
         }
 
+        await waitForPairingReady(8000);
         if (!sock) {
-            return res.send('<h3>Socket initializing... ২ সেকেন্ড পর রিফ্রেশ দিন।</h3>');
+            return res.send('<meta http-equiv="refresh" content="2"><h3 style="text-align:center;">Socket initializing... অপেক্ষা করুন।</h3>');
+        }
+
+        if (sock.authState?.creds?.registered) {
+            return res.send('<h3 style="font-family:sans-serif;text-align:center;">আগের অসম্পূর্ণ সেশন পাওয়া গেছে। <a href="/reset">এখানে ক্লিক করে Reset (/reset)</a> করে আবার /pair খুলুন।</h3>');
         }
 
         const code = await sock.requestPairingCode(phone);
@@ -549,6 +570,7 @@ app.get('/pair', async (req, res) => {
         res.send(`
             <div style="font-family:sans-serif;text-align:center;padding:40px;">
                 <h2>ক্যামেরা ছাড়া লিংক করার পেয়ারিং কোড:</h2>
+                <p style="color:#374151;font-size:18px;">Number: <b>+${phone}</b></p>
                 <div style="background:#25D366;color:white;display:inline-block;padding:15px 30px;border-radius:12px;font-size:36px;letter-spacing:6px;font-weight:bold;margin:20px 0;">
                     ${code}
                 </div>
@@ -557,12 +579,13 @@ app.get('/pair', async (req, res) => {
                     ১. WhatsApp খুলুন ➡️ ৩ ডট মেনু (বা Settings)।<br>
                     ২. <b>Linked devices</b> ➡️ <b>Link a device</b> এ চাপুন।<br>
                     ৩. একদম নিচে <b>"Link with phone number instead"</b> (বা নম্বর দিয়ে লিংক করুন)-এ চাপুন।<br>
-                    ৪. উপরের এই ৮ অক্ষরের কোডটি সেখানে বসিয়ে দিন।
+                    ৪. উপরের এই ৮ অক্ষরের কোডটি ২০ সেকেন্ডের মধ্যে বসিয়ে দিন।<br><br>
+                    <i>সমস্যা হলে <a href="/reset">Reset (/reset)</a> দিয়ে নতুন কোড নিন অথবা <a href="/qr">QR স্ক্যান (/qr)</a> করুন।</i>
                 </div>
             </div>
         `);
     } catch (err) {
-        res.send('<h3>Pairing Code Error: ' + err.message + ' — <a href="/reset">সেশন রিসেট করুন</a></h3>');
+        res.send('<h3>Pairing Code Error: ' + err.message + ' — <a href="/reset">সেশন রিসেট (/reset) করুন</a></h3>');
     }
 });
 
@@ -585,7 +608,7 @@ app.get('/reset', (req, res) => {
         app.locals.qr = null;
         lastCloseReason = 'manual_reset';
         connectToWhatsApp();
-        res.send('<h2 style="font-family:sans-serif;text-align:center;color:blue;">🔄 সেশন রিসেট হয়েছে! ৩ সেকেন্ড পর <a href="/qr">QR স্ক্যান করুন</a> অথবা <a href="/pair">কোড দিয়ে লিংক করুন</a>।</h2>');
+        res.send('<h2 style="font-family:sans-serif;text-align:center;color:blue;">🔄 সেশন রিসেট হয়েছে! ৪ সেকেন্ড পর <a href="/qr">QR স্ক্যান করুন</a> অথবা <a href="/pair">কোড দিয়ে লিংক করুন</a>।</h2>');
     } catch (e) {
         res.send('Reset error: ' + e.message);
     }
@@ -597,7 +620,7 @@ app.get('/qr', async (req, res) => {
     }
     if (app.locals.qr) {
         const qrImage = await QRCode.toDataURL(app.locals.qr);
-        return res.send(`<h2 style="font-family:sans-serif;text-align:center;">Scan with WhatsApp:</h2><div style="text-align:center;"><img src="${qrImage}"/></div><p style="text-align:center;"><a href="/pair">ক্যামেরা ছাড়া কোড দিয়ে লিংক করতে চাইলে এখানে ক্লিক করুন</a></p>`);
+        return res.send(`<h2 style="font-family:sans-serif;text-align:center;">Scan with WhatsApp:</h2><div style="text-align:center;"><img src="${qrImage}"/></div><p style="text-align:center;"><a href="/pair">ক্যামেরা ছাড়া কোড (+${FIXED_PHONE}) দিয়ে লিংক করতে চাইলে এখানে ক্লিক করুন</a></p>`);
     }
     return res.send(`<meta http-equiv="refresh" content="3"><h2 style="font-family:sans-serif;text-align:center;color:#d97706;">⏳ WhatsApp সংযুক্ত হচ্ছে... (Status: ${lastCloseReason})</h2><p style="text-align:center;">কয়েক সেকেন্ড অপেক্ষা করুন অথবা <a href="/reset">সেশন রিসেট (/reset) করুন</a></p>`);
 });
