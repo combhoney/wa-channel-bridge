@@ -8,7 +8,11 @@ const app = express();
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
-let sock;
+let sock = null;
+let isWaConnected = false;
+let isConnecting = false;
+let lastCloseReason = 'initializing';
+let reconnectTimer = null;
 let discoveredChannels = new Map();
 
 // ==================== কনফিগারেশন ====================
@@ -17,7 +21,7 @@ if (ADMIN_NUMBER && !ADMIN_NUMBER.endsWith('@s.whatsapp.net')) {
     ADMIN_NUMBER = ADMIN_NUMBER.replace(/[^0-9]/g, '') + '@s.whatsapp.net';
 }
 
-const API_KEYS = process.env.API_KEYS 
+const API_KEYS = process.env.API_KEYS
     ? process.env.API_KEYS.split(',').map(k => k.trim()).filter(Boolean)
     : [];
 
@@ -245,7 +249,7 @@ Respond with ONLY ONE WORD: ONLINE, FORM, WALKIN, or BSL.
 
 // ==================== হোয়াটসঅ্যাপ কানেকশন ও হ্যান্ডলার ====================
 async function syncKnownChannels() {
-    if (!sock) return;
+    if (!sock || !isWaConnected) return;
     for (const code of KNOWN_INVITES) {
         try {
             const meta = await sock.newsletterMetadata('invite', code);
@@ -257,193 +261,262 @@ async function syncKnownChannels() {
     }
 }
 
+function scheduleReconnect(ms = 4000) {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectToWhatsApp();
+    }, ms);
+}
+
+async function waitForConnection(timeoutMs = 25000) {
+    const start = Date.now();
+    if (!isWaConnected && !isConnecting && !reconnectTimer) {
+        connectToWhatsApp();
+    }
+    while (Date.now() - start < timeoutMs) {
+        if (sock && isWaConnected) return true;
+        if (app.locals.qr) return false; // QR স্ক্যান বাকি থাকলে অযথা ওয়েট করবে না
+        await delay(500);
+    }
+    return Boolean(sock && isWaConnected);
+}
+
 async function connectToWhatsApp() {
-    const { state, saveCreds } = await useMultiFileAuthState('baileys_auth');
-    const { version } = await fetchLatestWaWebVersion();
-
-    sock = makeWASocket({
-        version,
-        auth: state,
-        printQRInTerminal: false
-    });
-
-    sock.ev.on('creds.update', saveCreds);
-
-    // কল আসলে অটো মেসেজ দেওয়া
-    sock.ev.on('call', async (calls) => {
-        if (!isBotGloballyActive()) return;
-
-        for (const call of calls) {
-            if (call.status === 'offer') {
-                const callerJid = call.from;
-                if (isChatFiltered(callerJid)) continue;
-
-                try {
-                    await sock.sendPresenceUpdate('composing', callerJid);
-                    await delay(1500);
-                } catch (e) {}
-                const sentMsg = await sock.sendMessage(callerJid, {
-                    text: "দয়া করে কল না দিয়ে আপনার বিষয়টি মেসেজে লিখে জানান ভাই, আমরা মেসেজেই সাহায্য করব।"
-                });
-                if (sentMsg?.key?.id) botSentMessageIds.add(sentMsg.key.id);
-            }
+    if (isConnecting) return;
+    isConnecting = true;
+    try {
+        const { state, saveCreds } = await useMultiFileAuthState('baileys_auth');
+        let version;
+        try {
+            const latest = await fetchLatestWaWebVersion();
+            version = latest?.version;
+        } catch (e) {
+            console.log('⚠️ fetchLatestWaWebVersion failed, using built-in WA version:', e.message);
         }
-    });
 
-    sock.ev.on('messages.upsert', async (m) => {
-        if (!m || !m.messages || m.type !== 'notify') return;
+        if (sock && sock.ev) {
+            try { sock.ev.removeAllListeners(); } catch (e) {}
+            try { sock.end(); } catch (e) {}
+        }
 
-        for (const msg of m.messages) {
-            const jid = msg.key?.remoteJid;
-            const msgId = msg.key?.id;
-            if (!jid) continue;
+        const socketOpts = {
+            auth: state,
+            printQRInTerminal: false,
+            connectTimeoutMs: 60000,
+            keepAliveIntervalMs: 25000,
+            syncFullHistory: false,
+            markOnlineOnConnect: false
+        };
+        if (version) socketOpts.version = version;
 
-            const timestamp = (msg.messageTimestamp?.low || msg.messageTimestamp || 0) * 1000;
-            if (timestamp && (Date.now() - timestamp > 60000)) continue;
+        sock = makeWASocket(socketOpts);
 
-            if (jid.endsWith('@newsletter') || jid.startsWith('120363')) {
-                discoveredChannels.set(jid, jid);
-                continue;
+        sock.ev.on('creds.update', saveCreds);
+
+        // কল আসলে অটো মেসেজ দেওয়া
+        sock.ev.on('call', async (calls) => {
+            if (!isBotGloballyActive() || !isWaConnected) return;
+
+            for (const call of calls) {
+                if (call.status === 'offer') {
+                    const callerJid = call.from;
+                    if (isChatFiltered(callerJid)) continue;
+
+                    try {
+                        await sock.sendPresenceUpdate('composing', callerJid);
+                        await delay(1500);
+                    } catch (e) {}
+                    const sentMsg = await sock.sendMessage(callerJid, {
+                        text: "দয়া করে কল না দিয়ে আপনার বিষয়টি মেসেজে লিখে জানান ভাই, আমরা মেসেজেই সাহায্য করব।"
+                    });
+                    if (sentMsg?.key?.id) botSentMessageIds.add(sentMsg.key.id);
+                }
             }
-            if (jid.endsWith('@g.us') || jid === 'status@broadcast') continue;
+        });
 
-            if (botSentMessageIds.has(msgId)) {
-                botSentMessageIds.delete(msgId);
-                continue;
-            }
+        sock.ev.on('messages.upsert', async (m) => {
+            if (!m || !m.messages || m.type !== 'notify') return;
 
-            const text = (msg.message?.conversation || msg.message?.extendedTextMessage?.text || msg.message?.imageMessage?.caption || msg.message?.documentMessage?.caption || "").trim();
+            for (const msg of m.messages) {
+                const jid = msg.key?.remoteJid;
+                const msgId = msg.key?.id;
+                if (!jid) continue;
 
-            // এডমিন কমান্ড (#off, #on, #stop)
-            if (msg.key.fromMe) {
-                const cleanCmd = text.toLowerCase();
-                if (cleanCmd === "#off") { setGlobalBotStatus(false); return; }
-                if (cleanCmd === "#on") { setGlobalBotStatus(true); return; }
-                if (cleanCmd === "#stop") { addStoppedUser(jid); pausedUsers.set(jid, Infinity); return; }
-                pausedUsers.set(jid, Date.now() + 30 * 60 * 1000);
-                continue;
-            }
+                const timestamp = (msg.messageTimestamp?.low || msg.messageTimestamp || 0) * 1000;
+                if (timestamp && (Date.now() - timestamp > 60000)) continue;
 
-            if (!isBotGloballyActive()) continue;
-            if (isChatFiltered(jid)) continue; // ইতোমধ্যে ফাইল দেওয়া থাকলে আজীবন বন্ধ থাকবে
+                if (jid.endsWith('@newsletter') || jid.startsWith('120363')) {
+                    discoveredChannels.set(jid, jid);
+                    continue;
+                }
+                if (jid.endsWith('@g.us') || jid === 'status@broadcast') continue;
 
-            if (pausedUsers.has(jid)) {
-                if (Date.now() < pausedUsers.get(jid)) continue;
-                pausedUsers.delete(jid);
-            }
+                if (botSentMessageIds.has(msgId)) {
+                    botSentMessageIds.delete(msgId);
+                    continue;
+                }
 
-            let base64Image = null;
-            let extractedPdfText = "";
+                const text = (msg.message?.conversation || msg.message?.extendedTextMessage?.text || msg.message?.imageMessage?.caption || msg.message?.documentMessage?.caption || "").trim();
 
-            if (msg.message?.imageMessage) {
-                try {
-                    const buffer = await downloadMediaMessage(msg, 'buffer', {});
-                    base64Image = buffer.toString('base64');
-                } catch (e) {}
-            }
+                if (msg.key.fromMe) {
+                    const cleanCmd = text.toLowerCase();
+                    if (cleanCmd === "#off") { setGlobalBotStatus(false); return; }
+                    if (cleanCmd === "#on") { setGlobalBotStatus(true); return; }
+                    if (cleanCmd === "#stop") { addStoppedUser(jid); pausedUsers.set(jid, Infinity); return; }
+                    pausedUsers.set(jid, Date.now() + 30 * 60 * 1000);
+                    continue;
+                }
 
-            if (msg.message?.documentMessage && msg.message.documentMessage.mimetype === 'application/pdf') {
-                try {
-                    const buffer = await downloadMediaMessage(msg, 'buffer', {});
-                    const pdfData = await pdfParse(buffer);
-                    extractedPdfText = pdfData.text.slice(0, 2000);
-                } catch (e) {}
-            }
+                if (!isBotGloballyActive()) continue;
+                if (isChatFiltered(jid)) continue;
 
-            if (!text && !base64Image && !extractedPdfText) continue;
+                if (pausedUsers.has(jid)) {
+                    if (Date.now() < pausedUsers.get(jid)) continue;
+                    pausedUsers.delete(jid);
+                }
 
-            // ==================== ফিল্টার ১: চাকরির প্রশ্ন যাচাই ====================
-            const isActualJobInquiry = /(চাকরি|নিয়োগ|নিয়োগ|সার্কুলার|আবেদন|বিজ্ঞপ্তি|ভ্যাকেন্সি|জব|পদ|বোয়েসেল|বোয়েসেল|boesl|apply|circular|job|vacancy|post)/i.test(text) || base64Image !== null || extractedPdfText.length > 0;
+                let base64Image = null;
+                let extractedPdfText = "";
 
-            // ==================== ফিল্টার ২: কুশল বিনিময় ও সাধারণ কথা ====================
-            if (!isActualJobInquiry) {
-                let greetingReply = "";
+                if (msg.message?.imageMessage) {
+                    try {
+                        const buffer = await downloadMediaMessage(msg, 'buffer', {});
+                        base64Image = buffer.toString('base64');
+                    } catch (e) {}
+                }
 
-                if (/সালাম|আসসালামু|assalam|salam|slm/i.test(text)) {
-                    greetingReply = "ওয়ালাইকুম আসসালাম।";
-                } else if (/কি খবর|ki khobor|ki obostha|কি অবস্থা/i.test(text)) {
-                    greetingReply = "আলহামদুলিল্লাহ ভালো ভাই, আপনার কি খবর? কোনো চাকরির বিষয়ে সাহায্য লাগলে বলুন।";
-                } else if (/কেমন আছেন|kemon asen|kmn asen|ভালো আছেন/i.test(text)) {
-                    greetingReply = "আলহামদুলিল্লাহ, ভালো আছি।";
-                } else if (/^(হাই|হ্যালো|hello|hi|hlw|helo|ভাই|vai|bhai|ভাইয়া)[\s!?.]*$/i.test(text)) {
-                    greetingReply = "জি ভাই, বলুন কীভাবে সাহায্য করতে পারি?";
-                } else {
-                    greetingReply = "জি ভাই, কোনো চাকরির আবেদন বা সার্কুলার নিয়ে সাহায্য লাগলে জানান।";
+                if (msg.message?.documentMessage && msg.message.documentMessage.mimetype === 'application/pdf') {
+                    try {
+                        const buffer = await downloadMediaMessage(msg, 'buffer', {});
+                        const pdfData = await pdfParse(buffer);
+                        extractedPdfText = pdfData.text.slice(0, 2000);
+                    } catch (e) {}
+                }
+
+                if (!text && !base64Image && !extractedPdfText) continue;
+
+                const isActualJobInquiry = /(চাকরি|নিয়োগ|নিয়োগ|সার্কুলার|আবেদন|বিজ্ঞপ্তি|ভ্যাকেন্সি|জব|পদ|বোয়েসেল|বোয়েসেল|boesl|apply|circular|job|vacancy|post)/i.test(text) || base64Image !== null || extractedPdfText.length > 0;
+
+                if (!isActualJobInquiry) {
+                    let greetingReply = "";
+
+                    if (/সালাম|আসসালামু|assalam|salam|slm/i.test(text)) {
+                        greetingReply = "ওয়ালাইকুম আসসালাম।";
+                    } else if (/কি খবর|ki khobor|ki obostha|কি অবস্থা/i.test(text)) {
+                        greetingReply = "আলহামদুলিল্লাহ ভালো ভাই, আপনার কি খবর? কোনো চাকরির বিষয়ে সাহায্য লাগলে বলুন।";
+                    } else if (/কেমন আছেন|kemon asen|kmn asen|ভালো আছেন/i.test(text)) {
+                        greetingReply = "আলহামদুলিল্লাহ, ভালো আছি।";
+                    } else if (/^(হাই|হ্যালো|hello|hi|hlw|helo|ভাই|vai|bhai|ভাইয়া)[\s!?.]*$/i.test(text)) {
+                        greetingReply = "জি ভাই, বলুন কীভাবে সাহায্য করতে পারি?";
+                    } else {
+                        greetingReply = "জি ভাই, কোনো চাকরির আবেদন বা সার্কুলার নিয়ে সাহায্য লাগলে জানান।";
+                    }
+
+                    try { await sock.sendPresenceUpdate('composing', jid); } catch (e) {}
+                    await delay(1500);
+                    const sent = await sock.sendMessage(jid, { text: greetingReply });
+                    if (sent?.key?.id) botSentMessageIds.add(sent.key.id);
+                    try { await sock.sendPresenceUpdate('paused', jid); } catch (e) {}
+                    continue;
                 }
 
                 try { await sock.sendPresenceUpdate('composing', jid); } catch (e) {}
-                await delay(1500);
-                const sent = await sock.sendMessage(jid, { text: greetingReply });
+
+                let methodCategory = "ONLINE";
+
+                if (/বোয়েসেল|বোয়েসেল|boesl/i.test(text)) {
+                    methodCategory = "BSL";
+                } else if (base64Image || extractedPdfText) {
+                    methodCategory = await classifyJobMethod(extractedPdfText, base64Image);
+                } else {
+                    const article = await searchJobOnline(text);
+                    if (article) {
+                        methodCategory = await classifyJobMethod(article, null);
+                    } else {
+                        methodCategory = await classifyJobMethod(text, null);
+                    }
+                }
+
+                let finalReply = "";
+                if (methodCategory === "WALKIN") {
+                    finalReply = getFileContent("walkin.txt", "এটি সরাসরি অফিসে গিয়ে ইন্টারভিউ দিতে হবে বা কাগজপত্র জমা দিতে হবে। অনলাইনে আবেদন করা যাবে না।");
+                } else if (methodCategory === "FORM") {
+                    finalReply = getFileContent("form.txt", "এটি ডাকযোগে বা কুরিয়ারে আবেদন ফরম পাঠাতে হবে। অনলাইনে আবেদন করা যাবে না।");
+                } else if (methodCategory === "BSL") {
+                    finalReply = getFileContent("bsl.txt", "বোয়েসেলের এই নিয়োগে তাদের নিয়ম অনুযায়ী আবেদন সম্পন্ন করতে হবে।");
+                } else {
+                    finalReply = getFileContent("online.txt", "হ্যাঁ ভাই, এটা আমরা অনলাইনে আবেদন করে দিতে পারব। আপনার প্রয়োজনীয় কাগজপত্র পাঠিয়ে দিন।");
+                }
+
+                await delay(2000);
+
+                const sent = await sock.sendMessage(jid, { text: finalReply });
                 if (sent?.key?.id) botSentMessageIds.add(sent.key.id);
                 try { await sock.sendPresenceUpdate('paused', jid); } catch (e) {}
-                continue;
+
+                addStoppedUser(jid);
+                pausedUsers.set(jid, Infinity);
+                console.log(`✅ [ডেলিভারি সম্পন্ন] ${jid} কে ${methodCategory} পাঠানো হয়েছে এবং লক করা হয়েছে।`);
+            }
+        });
+
+        sock.ev.on('connection.update', (update) => {
+            const { connection, qr, lastDisconnect } = update;
+            if (qr) {
+                app.locals.qr = qr;
+                isWaConnected = false;
+                isConnecting = false;
+                lastCloseReason = 'waiting_for_qr_scan';
+                console.log('📱 New QR Code generated. Open /qr to scan.');
             }
 
-            // ==================== ফিল্টার ৩: চাকরির ক্ষেত্রে পদ্ধতি যাচাই ও টেক্সট ফাইল পাঠানো ====================
-            try { await sock.sendPresenceUpdate('composing', jid); } catch (e) {}
+            if (connection === 'close') {
+                isWaConnected = false;
+                isConnecting = false;
+                const statusCode = lastDisconnect?.error?.output?.statusCode;
+                const errMsg = lastDisconnect?.error?.message || 'unknown';
+                lastCloseReason = `${statusCode || 'err'}: ${errMsg}`;
+                console.log(`❌ WhatsApp Connection Closed -> ${lastCloseReason}`);
 
-            let methodCategory = "ONLINE";
-
-            if (/বোয়েসেল|বোয়েসেল|boesl/i.test(text)) {
-                methodCategory = "BSL";
-            } else if (base64Image || extractedPdfText) {
-                methodCategory = await classifyJobMethod(extractedPdfText, base64Image);
-            } else {
-                const article = await searchJobOnline(text);
-                if (article) {
-                    methodCategory = await classifyJobMethod(article, null);
-                } else {
-                    methodCategory = await classifyJobMethod(text, null);
+                if (statusCode === DisconnectReason.loggedOut || statusCode === 401 || statusCode === 405) {
+                    console.log('🧹 Clearing invalid baileys_auth session...');
+                    if (fs.existsSync('baileys_auth')) {
+                        fs.rmSync('baileys_auth', { recursive: true, force: true });
+                    }
+                    app.locals.qr = null;
                 }
+                scheduleReconnect(4000);
+            } else if (connection === 'open') {
+                isWaConnected = true;
+                isConnecting = false;
+                app.locals.qr = null;
+                lastCloseReason = 'connected';
+                console.log('✅ WhatsApp Connected Successfully!');
+                setTimeout(() => { syncKnownChannels(); }, 3000);
             }
-
-            let finalReply = "";
-
-            if (methodCategory === "WALKIN") {
-                finalReply = getFileContent("walkin.txt", "এটি সরাসরি অফিসে গিয়ে ইন্টারভিউ দিতে হবে বা কাগজপত্র জমা দিতে হবে। অনলাইনে আবেদন করা যাবে না।");
-            } else if (methodCategory === "FORM") {
-                finalReply = getFileContent("form.txt", "এটি ডাকযোগে বা কুরিয়ারে আবেদন ফরম পাঠাতে হবে। অনলাইনে আবেদন করা যাবে না।");
-            } else if (methodCategory === "BSL") {
-                finalReply = getFileContent("bsl.txt", "বোয়েসেলের এই নিয়োগে তাদের নিয়ম অনুযায়ী আবেদন সম্পন্ন করতে হবে।");
-            } else {
-                finalReply = getFileContent("online.txt", "হ্যাঁ ভাই, এটা আমরা অনলাইনে আবেদন করে দিতে পারব। আপনার প্রয়োজনীয় কাগজপত্র পাঠিয়ে দিন।");
-            }
-
-            await delay(2000);
-
-            // শুধু একবার ফাইল ডেলিভারি
-            const sent = await sock.sendMessage(jid, { text: finalReply });
-            if (sent?.key?.id) botSentMessageIds.add(sent.key.id);
-            try { await sock.sendPresenceUpdate('paused', jid); } catch (e) {}
-
-            // 🛑 ফাইল পাঠানো শেষ ➡️ এই কাস্টমার আজীবনের জন্য লক!
-            addStoppedUser(jid);
-            pausedUsers.set(jid, Infinity);
-            console.log(`✅ [ডেলিভারি সম্পন্ন] ${jid} কে ${methodCategory} পাঠানো হয়েছে এবং লক করা হয়েছে।`);
-        }
-    });
-
-    sock.ev.on('connection.update', (update) => {
-        const { connection, qr, lastDisconnect } = update;
-        if (qr) app.locals.qr = qr;
-
-        if (connection === 'close') {
-            const statusCode = lastDisconnect?.error?.output?.statusCode;
-            if (statusCode === DisconnectReason.loggedOut) {
-                if (fs.existsSync('baileys_auth')) {
-                    fs.rmSync('baileys_auth', { recursive: true, force: true });
-                }
-            }
-            connectToWhatsApp();
-        } else if (connection === 'open') {
-            console.log('✅ WhatsApp Connected Successfully!');
-            app.locals.qr = null;
-            setTimeout(() => { syncKnownChannels(); }, 3000);
-        }
-    });
+        });
+    } catch (err) {
+        isWaConnected = false;
+        isConnecting = false;
+        lastCloseReason = err.message || 'connect_error';
+        console.log('❌ connectToWhatsApp error:', lastCloseReason);
+        scheduleReconnect(5000);
+    }
 }
 
 connectToWhatsApp();
+
+// ==================== স্ট্যাটাস / কিপ-অ্যালাইভ এন্ডপয়েন্ট ====================
+app.get('/status', (req, res) => {
+    res.json({
+        connected: isWaConnected,
+        connecting: isConnecting,
+        hasQr: Boolean(app.locals.qr),
+        lastCloseReason,
+        channels: discoveredChannels.size
+    });
+});
 
 // ==================== পেয়ারিং কোড (ক্যামেরা ছাড়া লিংক) ====================
 app.get('/pair', async (req, res) => {
@@ -453,8 +526,12 @@ app.get('/pair', async (req, res) => {
             return res.send('<h3>অনুগ্রহ করে সঠিক নম্বর দিন। উদাহরণ: /pair?phone=88017XXXXXXXX</h3>');
         }
 
-        if (sock && sock.authState && sock.authState.creds && sock.authState.creds.registered) {
+        if (isWaConnected) {
             return res.send('<h2 style="font-family:sans-serif;text-align:center;color:green;">✅ WhatsApp is Already Connected!</h2>');
+        }
+
+        if (!sock) {
+            return res.send('<h3>Socket initializing... ২ সেকেন্ড পর রিফ্রেশ দিন।</h3>');
         }
 
         const code = await sock.requestPairingCode(phone);
@@ -475,36 +552,49 @@ app.get('/pair', async (req, res) => {
             </div>
         `);
     } catch (err) {
-        res.send('<h3>Pairing Code Error: ' + err.message + '</h3>');
+        res.send('<h3>Pairing Code Error: ' + err.message + ' — <a href="/reset">সেশন রিসেট করুন</a></h3>');
     }
 });
 
 // ==================== রিসেট, QR কোড ও চ্যানেল পোস্ট API ====================
 app.get('/reset', (req, res) => {
     try {
+        isWaConnected = false;
+        isConnecting = false;
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
+        if (sock && sock.ev) {
+            try { sock.ev.removeAllListeners(); } catch (e) {}
+            try { sock.end(); } catch (e) {}
+        }
         if (fs.existsSync('baileys_auth')) {
             fs.rmSync('baileys_auth', { recursive: true, force: true });
         }
         app.locals.qr = null;
+        lastCloseReason = 'manual_reset';
         connectToWhatsApp();
-        res.send('<h2 style="font-family:sans-serif;text-align:center;color:blue;">🔄 সেশন রিসেট হয়েছে! ২ সেকেন্ড পর <a href="/qr">QR স্ক্যান করুন</a> অথবা <a href="/pair">কোড দিয়ে লিংক করুন</a>।</h2>');
+        res.send('<h2 style="font-family:sans-serif;text-align:center;color:blue;">🔄 সেশন রিসেট হয়েছে! ৩ সেকেন্ড পর <a href="/qr">QR স্ক্যান করুন</a> অথবা <a href="/pair">কোড দিয়ে লিংক করুন</a>।</h2>');
     } catch (e) {
         res.send('Reset error: ' + e.message);
     }
 });
 
 app.get('/qr', async (req, res) => {
+    if (isWaConnected) {
+        return res.send('<h2 style="font-family:sans-serif;text-align:center;color:green;">✅ WhatsApp is Already Connected!</h2>');
+    }
     if (app.locals.qr) {
         const qrImage = await QRCode.toDataURL(app.locals.qr);
-        res.send(`<h2 style="font-family:sans-serif;text-align:center;">Scan with WhatsApp:</h2><div style="text-align:center;"><img src="${qrImage}"/></div><p style="text-align:center;"><a href="/pair">ক্যামেরা ছাড়া কোড দিয়ে লিংক করতে চাইলে এখানে ক্লিক করুন</a></p>`);
-    } else {
-        res.send('<h2 style="font-family:sans-serif;text-align:center;color:green;">✅ WhatsApp is Already Connected!</h2>');
+        return res.send(`<h2 style="font-family:sans-serif;text-align:center;">Scan with WhatsApp:</h2><div style="text-align:center;"><img src="${qrImage}"/></div><p style="text-align:center;"><a href="/pair">ক্যামেরা ছাড়া কোড দিয়ে লিংক করতে চাইলে এখানে ক্লিক করুন</a></p>`);
     }
+    return res.send(`<meta http-equiv="refresh" content="3"><h2 style="font-family:sans-serif;text-align:center;color:#d97706;">⏳ WhatsApp সংযুক্ত হচ্ছে... (Status: ${lastCloseReason})</h2><p style="text-align:center;">কয়েক সেকেন্ড অপেক্ষা করুন অথবা <a href="/reset">সেশন রিসেট (/reset) করুন</a></p>`);
 });
 
 async function getJidFromInvite(code) {
     try {
-        let clean = code.replace('https://whatsapp.com/channel/', '').replace('@newsletter', '').trim();
+        let clean = String(code || '').replace('https://whatsapp.com/channel/', '').replace('@newsletter', '').trim();
         if (clean.startsWith('120363')) return clean.endsWith('@newsletter') ? clean : `${clean}@newsletter`;
         if (discoveredChannels.has(clean)) return discoveredChannels.get(clean);
 
@@ -528,10 +618,16 @@ async function getJidFromInvite(code) {
 app.post('/send', async (req, res) => {
     try {
         const { channel_id, text, images } = req.body;
-        if (!sock) return res.status(500).json({ status: 'error', error: 'WhatsApp socket not connected' });
+        const ready = await waitForConnection(25000);
+        if (!ready || !sock || !isWaConnected) {
+            return res.status(503).json({
+                status: 'error',
+                error: `WhatsApp socket not connected (${lastCloseReason}). Please scan /qr or /pair.`
+            });
+        }
 
         let targetJid = await getJidFromInvite(channel_id);
-        if (!targetJid) return res.status(400).json({ status: 'error', error: `Could not resolve JID` });
+        if (!targetJid) return res.status(400).json({ status: 'error', error: 'Could not resolve JID' });
 
         if (images && Array.isArray(images) && images.length > 0) {
             const mainBuffer = Buffer.from(images[0], 'base64');
@@ -548,7 +644,14 @@ app.post('/send', async (req, res) => {
 
         res.json({ status: 'success', message: 'Posted to channel successfully!', jid: targetJid });
     } catch (error) {
-        res.status(500).json({ status: 'error', error: error.message });
+        const msg = error?.message || String(error);
+        console.log('❌ /send error:', msg);
+        if (msg.toLowerCase().includes('connection closed')) {
+            isWaConnected = false;
+            lastCloseReason = msg;
+            scheduleReconnect(2000);
+        }
+        res.status(500).json({ status: 'error', error: msg });
     }
 });
 
