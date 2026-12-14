@@ -3,11 +3,14 @@
   "version": "1.0.0",
   "description": "WhatsApp Channel Free Bridge",
   "main": "index.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
     "start": "node index.js"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.18",
+    "baileys": "^7.2.1",
     "express": "^4.19.2",
     "qrcode": "^1.5.3",
     "pdf-parse": "^1.1.1"
