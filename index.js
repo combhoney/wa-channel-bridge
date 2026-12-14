@@ -1,5 +1,4 @@
 const express = require('express');
-const { default: makeWASocket, useMultiFileAuthState, fetchLatestWaWebVersion, delay, DisconnectReason, downloadMediaMessage } = require('@whiskeysockets/baileys');
 const QRCode = require('qrcode');
 const fs = require('fs');
 const pdfParse = require('pdf-parse');
@@ -10,6 +9,22 @@ process.on('uncaughtException', (err) => {
 process.on('unhandledRejection', (err) => {
     console.error('⚠️ Unhandled Rejection:', err?.message || err);
 });
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+let makeWASocket, useMultiFileAuthState, fetchLatestWaWebVersion, Browsers, DisconnectReason, downloadMediaMessage;
+async function loadBaileys() {
+    if (makeWASocket) return;
+    const b = await import('baileys');
+    makeWASocket = typeof b.makeWASocket === 'function'
+        ? b.makeWASocket
+        : (typeof b.default === 'function' ? b.default : b.default?.default);
+    useMultiFileAuthState = b.useMultiFileAuthState;
+    fetchLatestWaWebVersion = b.fetchLatestWaWebVersion;
+    Browsers = b.Browsers;
+    DisconnectReason = b.DisconnectReason;
+    downloadMediaMessage = b.downloadMediaMessage;
+}
 
 const app = express();
 app.use(express.json({ limit: '50mb' }));
@@ -282,12 +297,12 @@ async function waitForConnection(timeoutMs = 25000) {
     while (Date.now() - start < timeoutMs) {
         if (sock && isWaConnected) return true;
         if (app.locals.qr) return false;
-        await delay(500);
+        await sleep(500);
     }
     return Boolean(sock && isWaConnected);
 }
 
-async function waitForPairingReady(timeoutMs = 8000) {
+async function waitForPairingReady(timeoutMs = 10000) {
     const start = Date.now();
     if (!sock && !isConnecting && !reconnectTimer) {
         connectToWhatsApp();
@@ -295,7 +310,7 @@ async function waitForPairingReady(timeoutMs = 8000) {
     while (Date.now() - start < timeoutMs) {
         if (isWaConnected) return true;
         if (sock && app.locals.qr) return true;
-        await delay(400);
+        await sleep(400);
     }
     return Boolean(sock);
 }
@@ -304,6 +319,7 @@ async function connectToWhatsApp() {
     if (isConnecting) return;
     isConnecting = true;
     try {
+        await loadBaileys();
         const { state, saveCreds } = await useMultiFileAuthState('baileys_auth');
         let version;
         try {
@@ -321,7 +337,7 @@ async function connectToWhatsApp() {
 
         const socketOpts = {
             auth: state,
-            browser: ['Ubuntu', 'Chrome', '22.04.4'],
+            browser: Browsers ? Browsers.ubuntu('Chrome') : ['Ubuntu', 'Chrome', '22.04.4'],
             printQRInTerminal: false,
             connectTimeoutMs: 60000,
             keepAliveIntervalMs: 25000,
@@ -345,7 +361,7 @@ async function connectToWhatsApp() {
 
                     try {
                         await mySock.sendPresenceUpdate('composing', callerJid);
-                        await delay(1500);
+                        await sleep(1500);
                     } catch (e) {}
                     const sentMsg = await mySock.sendMessage(callerJid, {
                         text: "দয়া করে কল না দিয়ে আপনার বিষয়টি মেসেজে লিখে জানান ভাই, আমরা মেসেজেই সাহায্য করব।"
@@ -434,7 +450,7 @@ async function connectToWhatsApp() {
                     }
 
                     try { await mySock.sendPresenceUpdate('composing', jid); } catch (e) {}
-                    await delay(1500);
+                    await sleep(1500);
                     const sent = await mySock.sendMessage(jid, { text: greetingReply });
                     if (sent?.key?.id) botSentMessageIds.add(sent.key.id);
                     try { await mySock.sendPresenceUpdate('paused', jid); } catch (e) {}
@@ -469,7 +485,7 @@ async function connectToWhatsApp() {
                     finalReply = getFileContent("online.txt", "হ্যাঁ ভাই, এটা আমরা অনলাইনে আবেদন করে দিতে পারব। আপনার প্রয়োজনীয় কাগজপত্র পাঠিয়ে দিন।");
                 }
 
-                await delay(2000);
+                await sleep(2000);
 
                 const sent = await mySock.sendMessage(jid, { text: finalReply });
                 if (sent?.key?.id) botSentMessageIds.add(sent.key.id);
@@ -500,7 +516,7 @@ async function connectToWhatsApp() {
                 lastCloseReason = `${statusCode || 'err'}: ${errMsg}`;
                 console.log(`❌ WhatsApp Connection Closed -> ${lastCloseReason}`);
 
-                if (statusCode === DisconnectReason.loggedOut || statusCode === 401 || statusCode === 405) {
+                if (statusCode === DisconnectReason?.loggedOut || statusCode === 401 || statusCode === 405) {
                     console.log('🧹 Clearing invalid baileys_auth session...');
                     if (fs.existsSync('baileys_auth')) {
                         fs.rmSync('baileys_auth', { recursive: true, force: true });
@@ -556,7 +572,7 @@ app.get('/pair', async (req, res) => {
             return res.send('<h2 style="font-family:sans-serif;text-align:center;color:green;">✅ WhatsApp is Already Connected!</h2>');
         }
 
-        await waitForPairingReady(8000);
+        await waitForPairingReady(10000);
         if (!sock) {
             return res.send('<meta http-equiv="refresh" content="2"><h3 style="text-align:center;">Socket initializing... অপেক্ষা করুন।</h3>');
         }
@@ -667,7 +683,7 @@ app.post('/send', async (req, res) => {
             await sock.sendMessage(targetJid, { image: mainBuffer, caption: text });
 
             for (let i = 1; i < images.length; i++) {
-                await delay(1200);
+                await sleep(1200);
                 const buffer = Buffer.from(images[i], 'base64');
                 await sock.sendMessage(targetJid, { image: buffer });
             }
